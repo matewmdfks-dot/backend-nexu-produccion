@@ -1,7 +1,18 @@
 const pool = require("../config/db");
 
+// ======================================================
+// 🛒 CREAR PEDIDO + FACTURA (CON DATOS DE FACTURACIÓN)
+// ======================================================
 exports.crearPedido = async (req, res) => {
-  const { usuario_id, items } = req.body;
+  const {
+    usuario_id,
+    items,
+    cliente_nombre,
+    cliente_cedula,
+    cliente_direccion,
+    cliente_telefono,
+    cliente_email
+  } = req.body;
 
   try {
     // 1️⃣ Validaciones básicas
@@ -11,6 +22,19 @@ exports.crearPedido = async (req, res) => {
 
     if (!items || items.length === 0) {
       return res.status(400).json({ message: "El pedido no tiene productos" });
+    }
+
+    // 🧾 Validar datos de facturación
+    if (
+      !cliente_nombre ||
+      !cliente_cedula ||
+      !cliente_direccion ||
+      !cliente_telefono ||
+      !cliente_email
+    ) {
+      return res.status(400).json({
+        message: "Faltan datos de facturación"
+      });
     }
 
     let subtotal = 0;
@@ -24,7 +48,7 @@ exports.crearPedido = async (req, res) => {
 
       if (producto.rows.length === 0) {
         return res.status(400).json({
-          message: `El producto con ID ${item.producto_id} no existe.`,
+          message: `El producto con ID ${item.producto_id} no existe`
         });
       }
 
@@ -32,23 +56,39 @@ exports.crearPedido = async (req, res) => {
 
       if (stock < item.cantidad) {
         return res.status(400).json({
-          message: `Stock insuficiente para el producto ${item.producto_id}. Disponible: ${stock}`,
+          message: `Stock insuficiente para el producto ${item.producto_id}. Disponible: ${stock}`
         });
       }
 
       subtotal += Number(precio) * item.cantidad;
     }
 
-    // 3️⃣ Calcular IVA (15%) y total
+    // 3️⃣ Calcular IVA y total
     const iva = subtotal * 0.15;
     const total = subtotal + iva;
 
-    // 4️⃣ Crear pedido principal
+    // 4️⃣ Crear pedido (CON DATOS DE FACTURACIÓN)
     const pedido = await pool.query(
-      `INSERT INTO pedidos (usuario_id, total, fecha) 
-       VALUES ($1, $2, NOW()) 
-       RETURNING id`,
-      [usuario_id, total]
+      `INSERT INTO pedidos (
+        usuario_id,
+        cliente_nombre,
+        cliente_cedula,
+        cliente_direccion,
+        cliente_telefono,
+        cliente_email,
+        total,
+        fecha
+      ) VALUES ($1,$2,$3,$4,$5,$6,$7,NOW())
+      RETURNING id`,
+      [
+        usuario_id,
+        cliente_nombre,
+        cliente_cedula,
+        cliente_direccion,
+        cliente_telefono,
+        cliente_email,
+        total
+      ]
     );
 
     const pedido_id = pedido.rows[0].id;
@@ -56,72 +96,77 @@ exports.crearPedido = async (req, res) => {
     // 5️⃣ Insertar detalles y descontar stock
     for (const item of items) {
       const producto = await pool.query(
-        "SELECT precio, stock FROM productos WHERE id = $1",
+        "SELECT precio FROM productos WHERE id = $1",
         [item.producto_id]
       );
 
       const precio_unitario = Number(producto.rows[0].precio);
       const iva_item = precio_unitario * 0.15;
 
-      // Insertar detalle
+      // Detalle
       await pool.query(
         `INSERT INTO pedidos_detalle 
           (pedido_id, producto_id, cantidad, precio_unitario, iva)
-          VALUES ($1, $2, $3, $4, $5)`,
+         VALUES ($1,$2,$3,$4,$5)`,
         [pedido_id, item.producto_id, item.cantidad, precio_unitario, iva_item]
       );
 
-      // Descontar stock (verifica que no baje de 0)
+      // Stock
       await pool.query(
-        `UPDATE productos 
-          SET stock = GREATEST(stock - $1, 0) 
-          WHERE id = $2`,
+        `UPDATE productos
+         SET stock = GREATEST(stock - $1, 0)
+         WHERE id = $2`,
         [item.cantidad, item.producto_id]
       );
     }
 
-    // 6️⃣ Generar número de factura único
+    // 6️⃣ Generar número de factura
     const numero_factura = `FAC-${Date.now()}`;
 
     // 7️⃣ Crear factura
     const factura = await pool.query(
-      `INSERT INTO facturas 
+      `INSERT INTO facturas
         (pedido_id, numero_factura, subtotal, iva, total, fecha)
-        VALUES ($1, $2, $3, $4, $5, NOW())
-        RETURNING *`,
+       VALUES ($1,$2,$3,$4,$5,NOW())
+       RETURNING *`,
       [pedido_id, numero_factura, subtotal, iva, total]
     );
 
-    // 8️⃣ Devolver respuesta con todo el detalle
-    res.json({
+    // 8️⃣ Respuesta final
+    res.status(201).json({
       message: "✅ Pedido y factura creados correctamente",
       pedido_id,
       factura: factura.rows[0],
       resumen: {
         subtotal,
         iva,
-        total,
-      },
+        total
+      }
     });
+
   } catch (error) {
     console.error("❌ Error al crear pedido:", error);
     res.status(500).json({ message: "Error interno al crear el pedido" });
   }
 };
 
-// 📦 Obtener todos los pedidos de un usuario
+// ======================================================
+// 📦 Obtener pedidos por usuario
+// ======================================================
 exports.obtenerPedidosUsuario = async (req, res) => {
   const usuario_id = req.params.id;
 
   try {
     const pedidos = await pool.query(
       `SELECT 
-          p.id AS pedido_id,
-          p.fecha,
-          p.total,
-          f.numero_factura,
-          f.subtotal,
-          f.iva
+        p.id AS pedido_id,
+        p.fecha,
+        p.total,
+        p.cliente_nombre,
+        p.cliente_cedula,
+        f.numero_factura,
+        f.subtotal,
+        f.iva
        FROM pedidos p
        LEFT JOIN facturas f ON f.pedido_id = p.id
        WHERE p.usuario_id = $1
@@ -129,15 +174,14 @@ exports.obtenerPedidosUsuario = async (req, res) => {
       [usuario_id]
     );
 
-    // Obtener detalles de cada pedido
     const pedidosConDetalles = [];
 
     for (const pedido of pedidos.rows) {
       const detalles = await pool.query(
         `SELECT 
-            d.cantidad,
-            d.precio_unitario,
-            pr.nombre
+          d.cantidad,
+          d.precio_unitario,
+          pr.nombre
          FROM pedidos_detalle d
          JOIN productos pr ON pr.id = d.producto_id
          WHERE d.pedido_id = $1`,
@@ -153,11 +197,12 @@ exports.obtenerPedidosUsuario = async (req, res) => {
     res.json(pedidosConDetalles);
   } catch (error) {
     console.error("❌ Error al obtener pedidos:", error);
-    res.status(500).json({ message: "Error al obtener los pedidos del usuario" });
+    res.status(500).json({ message: "Error al obtener los pedidos" });
   }
 };
+
 // ======================================================
-// 🔹 Obtener TODOS los pedidos (para el admin)
+// 🧑‍💼 Obtener TODOS los pedidos (admin)
 // ======================================================
 exports.obtenerTodosLosPedidos = async (req, res) => {
   try {
@@ -177,13 +222,13 @@ exports.obtenerTodosLosPedidos = async (req, res) => {
 
     res.json(pedidos.rows);
   } catch (error) {
-    console.error("❌ Error al obtener todos los pedidos:", error);
-    res.status(500).json({ message: "Error al obtener todos los pedidos" });
+    console.error("❌ Error al obtener pedidos:", error);
+    res.status(500).json({ message: "Error al obtener pedidos" });
   }
 };
 
 // ======================================================
-// 🔹 Contar TODOS los pedidos
+// 🔢 Contar pedidos
 // ======================================================
 exports.contarPedidos = async (req, res) => {
   try {
@@ -191,31 +236,24 @@ exports.contarPedidos = async (req, res) => {
     res.json({ total: Number(result.rows[0].total) });
   } catch (error) {
     console.error("❌ Error al contar pedidos:", error);
-    res.status(500).json({ message: "Error al contar los pedidos" });
+    res.status(500).json({ message: "Error al contar pedidos" });
   }
 };
 
 // ======================================================
-// 🔹 Eliminar un pedido
+// 🗑️ Eliminar pedido
 // ======================================================
 exports.eliminarPedido = async (req, res) => {
   const { id } = req.params;
 
   try {
-    // Eliminar factura relacionada (si existe)
     await pool.query("DELETE FROM facturas WHERE pedido_id = $1", [id]);
-
-    // Eliminar los detalles del pedido
     await pool.query("DELETE FROM pedidos_detalle WHERE pedido_id = $1", [id]);
-
-    // Finalmente eliminar el pedido
     await pool.query("DELETE FROM pedidos WHERE id = $1", [id]);
 
     res.json({ message: "Pedido eliminado correctamente ✅" });
   } catch (error) {
     console.error("❌ Error al eliminar pedido:", error);
-    res.status(500).json({ message: "Error al eliminar el pedido" });
+    res.status(500).json({ message: "Error al eliminar pedido" });
   }
 };
-
-
